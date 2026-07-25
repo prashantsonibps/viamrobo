@@ -71,6 +71,11 @@ MIN_CONFIDENCE = float(os.environ.get("VIAM_MIN_CONFIDENCE", "0.5"))
 # SAFETY GATE: motion is disabled unless VIAM_EXECUTE=1. Detect-only otherwise.
 EXECUTE_MOTION = os.environ.get("VIAM_EXECUTE", "0") == "1"
 
+# Depth frames are large enough to drop some remote cloud connections. By
+# default, intersect the camera ray with the already-calibrated grasp-height
+# plane instead. Opt into depth-frame transfer with VIAM_USE_DEPTH=1.
+USE_DEPTH = os.environ.get("VIAM_USE_DEPTH", "0") == "1"
+
 # The objects sit on a flat surface at a known, already-tuned grasp height, and
 # depth-derived z is noisier than that. So by default we take x/y from the
 # detection but keep the proven pick z from pick_and_place.PICK_POSE. Set
@@ -138,6 +143,18 @@ def sample_depth(depth_arr, u: int, v: int, half: int = DEPTH_WINDOW_HALF):
     return statistics.median(values) if values else None
 
 
+async def transform_camera_point(machine, x: float, y: float, z: float):
+    """Transform a point from CAMERA_FRAME into DEST_FRAME."""
+    camera_point = PoseInFrame(
+        reference_frame=CAMERA_FRAME,
+        pose=Pose(x=x, y=y, z=z, o_x=0.0, o_y=0.0, o_z=1.0, theta=0.0),
+    )
+    transformed = await with_retries(
+        lambda: machine.transform_pose(camera_point, DEST_FRAME), "transform_pose"
+    )
+    return transformed.pose
+
+
 async def compute_pick_pose(machine, camera: Camera, vision: VisionClient):
     """Detect the target and return (pick_pose, detection), or raise on failure."""
     detections = await with_retries(
@@ -162,40 +179,53 @@ async def compute_pick_pose(machine, camera: Camera, vision: VisionClient):
     props = await with_retries(lambda: camera.get_properties(), "get_properties")
     intr = props.intrinsic_parameters
 
-    images, _ = await with_retries(lambda: camera.get_images(timeout=25), "get_images")
-    depth_img = next((i for i in images if i.name == "depth"), None)
-    if depth_img is None:
-        raise RuntimeError("Camera returned no depth image; is it an RGBD camera?")
-    depth_arr = depth_img.bytes_to_depth_array()
+    ray_x = (u - intr.center_x_px) / intr.focal_x_px
+    ray_y = (v - intr.center_y_px) / intr.focal_y_px
 
-    z_mm = sample_depth(depth_arr, u, v)
-    if z_mm is None:
-        raise RuntimeError(
-            f"No valid depth near pixel ({u},{v}); object may be out of range"
+    if USE_DEPTH:
+        images, _ = await with_retries(
+            lambda: camera.get_images(filter_source_names=["depth"], timeout=40),
+            "get depth image",
         )
-    LOGGER.info("Depth at target center: %.1f mm", z_mm)
+        depth_img = next((i for i in images if i.name == "depth"), None)
+        if depth_img is None:
+            raise RuntimeError("Camera returned no depth image; is it an RGBD camera?")
+        depth_arr = depth_img.bytes_to_depth_array()
+        z_mm = sample_depth(depth_arr, u, v)
+        if z_mm is None:
+            raise RuntimeError(
+                f"No valid depth near pixel ({u},{v}); object may be out of range"
+            )
+        LOGGER.info("Depth at target center: %.1f mm", z_mm)
+        cam_x, cam_y, cam_z = deproject(u, v, z_mm, intr)
+        p = await transform_camera_point(machine, cam_x, cam_y, cam_z)
+        pick_z = p.z if USE_DEPTH_Z else PICK_POSE.z
+        LOGGER.info(
+            "Depth-derived point in '%s': x=%.1f y=%.1f z=%.1f",
+            DEST_FRAME, p.x, p.y, p.z,
+        )
+        pick_pose = Pose(x=p.x, y=p.y, z=pick_z, **GRASP)
+    else:
+        # A pixel defines a ray, not a point. Transform the camera origin and a
+        # point 1 m along that ray, then intersect it with the calibrated
+        # tabletop grasp-height plane in DEST_FRAME.
+        origin = await transform_camera_point(machine, 0.0, 0.0, 0.0)
+        ray_point = await transform_camera_point(
+            machine, ray_x * 1000.0, ray_y * 1000.0, 1000.0
+        )
+        dz = ray_point.z - origin.z
+        if abs(dz) < 1e-6:
+            raise RuntimeError("Camera ray is parallel to the grasp-height plane")
+        scale = (PICK_POSE.z - origin.z) / dz
+        pick_x = origin.x + scale * (ray_point.x - origin.x)
+        pick_y = origin.y + scale * (ray_point.y - origin.y)
+        pick_pose = Pose(x=pick_x, y=pick_y, z=PICK_POSE.z, **GRASP)
+        LOGGER.info(
+            "Ray/plane point in '%s': x=%.1f y=%.1f z=%.1f "
+            "(set VIAM_USE_DEPTH=1 to use the depth image)",
+            DEST_FRAME, pick_pose.x, pick_pose.y, pick_pose.z,
+        )
 
-    cam_x, cam_y, cam_z = deproject(u, v, z_mm, intr)
-    LOGGER.info("Point in camera frame: x=%.1f y=%.1f z=%.1f mm", cam_x, cam_y, cam_z)
-
-    # Transform the point from the camera frame into the destination frame using
-    # the machine's frame system. Orientation here is a placeholder; we only use
-    # the returned position and pair it with the measured GRASP orientation.
-    cam_pif = PoseInFrame(
-        reference_frame=CAMERA_FRAME,
-        pose=Pose(x=cam_x, y=cam_y, z=cam_z, o_x=0.0, o_y=0.0, o_z=-1.0, theta=0.0),
-    )
-    dest_pif = await with_retries(
-        lambda: machine.transform_pose(cam_pif, DEST_FRAME), "transform_pose"
-    )
-    p = dest_pif.pose
-    LOGGER.info("Object in '%s' frame: x=%.1f y=%.1f z=%.1f", DEST_FRAME, p.x, p.y, p.z)
-
-    pick_z = p.z if USE_DEPTH_Z else PICK_POSE.z
-    if not USE_DEPTH_Z:
-        LOGGER.info("Using detected x/y with fixed grasp z=%.4f (set VIAM_USE_DEPTH_Z=1 to use depth z)", pick_z)
-
-    pick_pose = Pose(x=p.x, y=p.y, z=pick_z, **GRASP)
     return pick_pose, det
 
 

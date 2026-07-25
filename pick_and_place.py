@@ -23,6 +23,7 @@ Credentials and resource names come from environment variables (see
 
 import asyncio
 import os
+from typing import Optional
 
 from viam.components.arm import Arm
 from viam.components.gripper import Gripper
@@ -53,7 +54,7 @@ GRIPPER_NAME = os.environ.get("VIAM_GRIPPER_NAME", "gripper-1")
 GRASP = {"o_x": -0.17446, "o_y": -0.00274, "o_z": -0.98466, "theta": -179.8715}
 
 # START sits this far directly above PICK; PLACE is offset sideways (mm).
-START_HEIGHT = 200.0
+START_HEIGHT = float(os.environ.get("VIAM_APPROACH_HEIGHT_MM", "200"))
 PLACE_LEFT_OFFSET = 25.0  # +y = left in the arm base frame; flip to -25.0 if
 # the arm moves the wrong direction
 
@@ -62,6 +63,8 @@ PLACE_LEFT_OFFSET = 25.0  # +y = left in the arm base frame; flip to -25.0 if
 # the gripper finish clamping before the arm lifts. Increase if it still slips.
 SETTLE_SECONDS = 1.0
 CLAMP_SECONDS = 1.5
+ARM_MOVE_TIMEOUT_SECONDS = float(os.environ.get("VIAM_ARM_TIMEOUT_SECONDS", "60"))
+GRIPPER_TIMEOUT_SECONDS = float(os.environ.get("VIAM_GRIPPER_TIMEOUT_SECONDS", "45"))
 
 # PICK is your measured grasp point (z 214.7491), lowered 2 mm so the gripper
 # reaches down far enough to grab the object.
@@ -85,7 +88,16 @@ def connect_options() -> "RobotClient.Options":
             + ", ".join(missing)
             + "\nSee .env.example and set them before running."
         )
-    return RobotClient.Options.with_api_key(api_key=API_KEY, api_key_id=API_KEY_ID)
+    return RobotClient.Options.with_api_key(
+        api_key=API_KEY,
+        api_key_id=API_KEY_ID,
+        # This machine has repeatedly returned SESSION_EXPIRED during physical
+        # commands. Use independent authenticated RPCs and fail cleanly instead
+        # of hanging in the SDK's background reconnect loop.
+        disable_sessions=True,
+        check_connection_interval=0,
+        attempt_reconnect_interval=0,
+    )
 
 
 def offset_pose(pose: Pose, *, dx: float = 0.0, dy: float = 0.0, dz: float = 0.0) -> Pose:
@@ -104,23 +116,32 @@ def offset_pose(pose: Pose, *, dx: float = 0.0, dy: float = 0.0, dz: float = 0.0
 async def move_to(arm: Arm, pose: Pose, label: str) -> None:
     """Move the arm's end effector to `pose`."""
     LOGGER.info("Moving to %s: x=%.1f y=%.1f z=%.1f", label, pose.x, pose.y, pose.z)
-    await arm.move_to_position(pose)
+    await arm.move_to_position(pose, timeout=ARM_MOVE_TIMEOUT_SECONDS)
 
 
-async def execute_pick_place(arm: Arm, gripper: Gripper, pick_pose: Pose) -> None:
-    """Run one lift-before-shift pick-and-place cycle, picking at `pick_pose`.
+async def execute_pick_place(
+    arm: Arm,
+    gripper: Gripper,
+    pick_pose: Pose,
+    place_pose: Optional[Pose] = None,
+    require_grab: bool = False,
+) -> None:
+    """Run one lift-before-shift cycle from `pick_pose` to `place_pose`.
 
-    Derived waypoints (orientation is inherited from `pick_pose`):
+    If `place_pose` is omitted, preserve the original behavior by shifting the
+    pick pose by PLACE_LEFT_OFFSET. Approach orientations come from each pose.
+
+    Derived waypoints:
         start / lift   = pick_pose raised by START_HEIGHT
-        place          = pick_pose shifted by PLACE_LEFT_OFFSET in y
+        place          = explicit place_pose, or pick shifted in y
         place_approach = place raised by START_HEIGHT
     """
     start = offset_pose(pick_pose, dz=START_HEIGHT)
-    place = offset_pose(pick_pose, dy=PLACE_LEFT_OFFSET)
+    place = place_pose or offset_pose(pick_pose, dy=PLACE_LEFT_OFFSET)
     place_approach = offset_pose(place, dz=START_HEIGHT)
 
     LOGGER.info("Opening gripper")
-    await gripper.open()
+    await gripper.open(timeout=GRIPPER_TIMEOUT_SECONDS)
 
     # Descend onto the object and grab it.
     await move_to(arm, start, "START (above pick)")
@@ -132,9 +153,11 @@ async def execute_pick_place(arm: Arm, gripper: Gripper, pick_pose: Pose) -> Non
     await asyncio.sleep(SETTLE_SECONDS)
 
     LOGGER.info("Closing gripper to grab the object")
-    grabbed = await gripper.grab()
+    grabbed = await gripper.grab(timeout=GRIPPER_TIMEOUT_SECONDS)
     if not grabbed:
         LOGGER.warning("Gripper did not report a successful grab")
+        if require_grab:
+            raise RuntimeError("Aborting cycle because the gripper did not confirm a grasp")
 
     # Hold at the pick location to let the gripper finish clamping before lifting.
     LOGGER.info("Holding %.1fs for the gripper to clamp", CLAMP_SECONDS)
@@ -148,7 +171,7 @@ async def execute_pick_place(arm: Arm, gripper: Gripper, pick_pose: Pose) -> Non
     await move_to(arm, place, "PLACE")
 
     LOGGER.info("Opening gripper to release the object")
-    await gripper.open()
+    await gripper.open(timeout=GRIPPER_TIMEOUT_SECONDS)
 
     # Retreat up so the gripper clears the placed object.
     await move_to(arm, place_approach, "RETREAT (above place)")
